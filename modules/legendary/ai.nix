@@ -88,12 +88,72 @@ let
     else if has "amd" then "rocm"
     else if has "intel-arc" then "xpu"
     else "cpu";
+  fromFlake = mediaBackend == "cuda" || mediaBackend == "xpu";
   comfyPackages = (inputs.comfyui or (throw ''
     module.ai.media needs the flake input "comfyui" in flake.nix:
       comfyui.url = "github:utensils/comfyui-nix";'')).packages.${system};
+
+  # ROCm and processor builds: nixpkgs' ComfyUI at a fixed revision on which cache.nixos.org
+  # has every part, ROCm PyTorch included. Only ComfyUI, its Python environment, spandrel and
+  # comfy-kitchen build locally, none with a test suite. A newer revision can lack the ROCm
+  # PyTorch download (hours of compiling), so move the pin only to one checked to be cached.
+  # fetchTarball with a hash is allowed in pure evaluation.
+  comfyNixpkgs = import (builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/f4a03c008967841f2a0b3cb7c436fc6fc31671f6.tar.gz";
+    sha256 = "sha256-ziZn2PvCJE5JEEpqTdxXwJpPB+L3YqoCpTAMCzyaP3U=";
+  }) {
+    inherit system;
+    config = { };
+    overlays = [ ];
+  };
+
+  # pip runs inside ComfyUI so custom nodes can install their requirements; torchaudio is
+  # compiled against PyTorch, so it has to be the NixOS (ROCm) build, never PyPI's.
+  comfyNixApp = (if mediaBackend == "rocm" then comfyNixpkgs.pkgsRocm else comfyNixpkgs).comfyui.override {
+    extraPackages = ps: [ ps.pip ps.torchaudio ];
+  };
+  comfyPython = comfyNixApp.pythonEnv;
+  comfySite = "${comfyPython}/${comfyPython.sitePackages}";
+
+  # Every package NixOS provides, pinned, so pip only ever adds packages next to them.
+  comfyConstraints = pkgs.runCommand "comfyui-constraints.txt" { } ''
+    ${comfyPython.interpreter} -I - > $out <<'EOF'
+    import importlib.metadata as m
+    pins = {f"{d.metadata['Name']}=={d.version}" for d in m.distributions(path=["${comfySite}"])}
+    print("\n".join(sorted(p for p in pins if not p.lower().startswith("pip=="))))
+    EOF
+  '';
+
+  # The "comfyui" command, and the service: see ai/comfyui-start.sh. Compilers and git are
+  # for custom nodes that build or clone something; the libraries are the ones PyPI's
+  # prebuilt packages expect to find on a normal Linux system.
+  comfyStart = pkgs.writeShellApplication {
+    name = "comfyui";
+    runtimeInputs = with comfyNixpkgs; [ git stdenv.cc cmake ninja pkg-config ffmpeg-headless ];
+    runtimeEnv = {
+      COMFY_APP = "${comfyNixApp}/share/comfyui";
+      COMFY_INTERPRETER = comfyPython.python.interpreter;
+      COMFY_SITE = comfySite;
+      COMFY_BASE = if mediaDir != null then mediaDir else "";
+      COMFY_FONT_DIRS = lib.concatMapStringsSep ":" (f: "${f}/share/fonts/truetype")
+        (with comfyNixpkgs; [ dejavu_fonts liberation_ttf ]);
+      COMFY_ROCM = lib.optionalString (mediaBackend == "rocm") "1";
+      COMFY_ATTENTION_NODE = pkgs.writeText "comfyui-attention-node.py"
+        (builtins.readFile (assets + "/comfyui-attention-node.py"));
+      PIP_CONSTRAINT = comfyConstraints;
+      PIP_DISABLE_PIP_VERSION_CHECK = "1";
+      PIP_RETRIES = "1";
+      PYTHONNOUSERSITE = "1";
+      LD_LIBRARY_PATH = lib.makeLibraryPath (with comfyNixpkgs; [ stdenv.cc.cc.lib zlib libGL glib ]);
+    };
+    checkPhase = ''${pkgs.stdenv.shellDryRun} "$target"'';
+    text = builtins.readFile (assets + "/comfyui-start.sh");
+  };
+
   comfyPackage = {
-    cpu = comfyPackages.default;
-    inherit (comfyPackages) cuda rocm xpu;
+    cpu = comfyStart;
+    rocm = comfyStart;
+    inherit (comfyPackages) cuda xpu;
   }.${mediaBackend};
 
   launcher = pkgs.writeScriptBin "ai-launcher" (
@@ -375,14 +435,12 @@ in
     (lib.mkIf cfg.media.enable {
       systemd.user.services.comfyui = {
         description = "ComfyUI (image generation)";
-        # ROCm: the flake ships xformers (CUDA-only kernels) and ComfyUI picks it, failing with
-        # "No operator found for memory_efficient_attention_forward"; use PyTorch attention.
-        # rocminfo lets ComfyUI detect the GPU architecture.
+        # rocminfo lets ComfyUI detect the GPU architecture. The launcher picks the attention.
         path = lib.optional (mediaBackend == "rocm") pkgs.rocmPackages.rocminfo;
         serviceConfig = {
-          ExecStart = lib.escapeShellArgs ([ "${comfyPackage}/bin/comfy-ui" "--port" (toString comfyPort) ]
-            ++ lib.optionals (mediaDir != null) [ "--base-directory" mediaDir ]
-            ++ lib.optional (mediaBackend == "rocm") "--use-pytorch-cross-attention");
+          # The nixpkgs launcher already knows the data folder (default ~/.config/comfy-ui).
+          ExecStart = lib.escapeShellArgs ([ (lib.getExe comfyPackage) "--port" (toString comfyPort) ]
+            ++ lib.optionals (fromFlake && mediaDir != null) [ "--base-directory" mediaDir ]);
           Restart = "no";
         };
       };
@@ -395,7 +453,7 @@ in
         };
       };
 
-      nix.settings = {
+      nix.settings = lib.mkIf fromFlake {
         extra-substituters = [
           "https://comfyui.cachix.org"
           "https://nix-community.cachix.org"

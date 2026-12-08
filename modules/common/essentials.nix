@@ -27,6 +27,9 @@ in
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
       nix.settings.experimental-features = [ "nix-command" "flakes" ];
+      # Builds (rebuilds, updates, the ISO) only get CPU and disk time the desktop leaves free.
+      nix.daemonCPUSchedPolicy = default "batch";
+      nix.daemonIOSchedClass = default "idle";
 
       # Plain value: nixpkgs.config does not merge mkDefault.
       nixpkgs.config.allowUnfree = true;
@@ -96,6 +99,14 @@ in
       services.fwupd.enable = default true;
 
       services.fstrim.enable = default true;
+
+      # Framework Laptop 16 input modules (USB vendor 32ac, QMK firmware) describe their
+      # "System Control" keys in a way udev classifies as a joystick, so games, Steam and
+      # Wine see the keyboard as a gamepad whose axis rests at one end (a held up/down).
+      # Clearing the flag hides those interfaces from games; the keys keep working.
+      services.udev.extraRules = ''
+        SUBSYSTEMS=="input", ATTRS{id/vendor}=="32ac", ENV{ID_INPUT_JOYSTICK}=""
+      '';
 
       zramSwap.enable = default true;
 

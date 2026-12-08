@@ -24,6 +24,31 @@ let
 
   fsTypeOf = t: if t == "ntfs" then "ntfs3" else t; # the kernel's own NTFS driver
 
+  # udisks (and with it Dolphin, GNOME Files, COSMIC Files) lists every partition, the
+  # system's own included: the EFI partition, the encrypted container around the root drive,
+  # and a Btrfs drive once per mounted subvolume. These rules hide what this configuration
+  # mounts as part of the system, matched by however its device is named.
+  systemFolders = [ "/" "/boot" "/boot/efi" "/efi" "/home" "/nix" "/var" "/tmp" ];
+  udevMatch = device:
+    let
+      byUuid = builtins.match "/dev/disk/by-uuid/(.+)" device;
+      byLabel = builtins.match "/dev/disk/by-label/(.+)" device;
+      byPartUuid = builtins.match "/dev/disk/by-partuuid/(.+)" device;
+      mapper = builtins.match "/dev/mapper/(.+)" device;
+    in
+    if byUuid != null then ''ENV{ID_FS_UUID}=="${builtins.head byUuid}"''
+    else if byLabel != null then ''ENV{ID_FS_LABEL}=="${builtins.head byLabel}"''
+    else if byPartUuid != null then ''ENV{ID_PART_ENTRY_UUID}=="${builtins.head byPartUuid}"''
+    else if mapper != null then ''ENV{DM_NAME}=="${builtins.head mapper}"''
+    else null;
+  systemDevices = lib.unique (
+    map (fs: fs.device or "") (lib.filter (fs: lib.elem fs.mountPoint systemFolders) (lib.attrValues config.fileSystems))
+    ++ map (d: d.device) (lib.attrValues config.boot.initrd.luks.devices)
+    ++ map (s: s.device or "") config.swapDevices);
+  hideRules = lib.concatMapStrings (m: ''
+    SUBSYSTEM=="block", ${m}, ENV{UDISKS_IGNORE}="1"
+  '') (lib.unique (lib.filter (m: m != null) (map udevMatch systemDevices)));
+
   linuxDrives = lib.filterAttrs (_: d: lib.elem d.fsType linuxTypes) cfg;
 
   driveType = lib.types.submodule {
@@ -67,6 +92,10 @@ in
 
   config = lib.mkIf config.module.drives.enable {
     myOS.drives = fromFile;
+
+    services.udev.extraRules = hideRules + ''
+      SUBSYSTEM=="block", ENV{ID_PART_ENTRY_TYPE}=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b", ENV{UDISKS_IGNORE}="1"
+    '';
 
     fileSystems = lib.mapAttrs (_: d: {
       device = "/dev/disk/by-uuid/${d.uuid}";

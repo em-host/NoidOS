@@ -48,6 +48,26 @@ in
   };
 
   config = lib.mkMerge [
+    {
+      # A file system or swap on /dev/mapper/<name> needs that LUKS device unlocked at boot;
+      # otherwise systemd waits 90 s for it and then starts without it. The hardware scan
+      # does not find encrypted swap, so its line is easily lost when hosts/ files are replaced.
+      warnings =
+        let
+          crypttab = config.environment.etc.crypttab.text or "";
+          unopened = lib.filter
+            (name: !(config.boot.initrd.luks.devices ? ${name}) && !(lib.hasInfix name crypttab))
+            (lib.concatMap
+              (device: let m = builtins.match "/dev/mapper/([^/]+)" device; in lib.optional (m != null) (builtins.head m))
+              (map (fs: fs.device or "") (lib.attrValues config.fileSystems) ++ map (s: s.device or "") config.swapDevices));
+        in
+        map (name: ''
+          /dev/mapper/${name} is used as a drive or swap, but nothing unlocks it at boot, so
+          starting waits 90 seconds for it. If it is a LUKS partition, add to hosts/configuration.nix:
+            boot.initrd.luks.devices."${name}".device = "/dev/disk/by-uuid/<its UUID>";
+        '') (lib.unique unopened);
+    }
+
   {
     # Not tied to the switch: any kernel needs this (see signModules above).
     nixpkgs.overlays = [

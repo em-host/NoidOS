@@ -57,6 +57,14 @@ in
           echo "pc-$(${pkgs.util-linux}/bin/uuidgen | cut -d- -f1)" > /proc/sys/kernel/hostname
         '';
       };
+
+      # Chromium-based browsers and Electron apps (Brave, Vesktop, Obsidian...) stamp their
+      # profile lock with the hostname. After an unclean exit they only clear a lock from the
+      # same host, so with a new hostname every boot the profile looks in use by another
+      # computer. At login nothing of the user's runs yet, so leftover locks can go.
+      systemd.user.tmpfiles.rules = lib.concatMap
+        (dir: map (file: "r ${dir}/${file}") [ "SingletonLock" "SingletonSocket" "SingletonCookie" ])
+        [ "%h/.config/*" "%h/.config/*/*" "%h/.var/app/*/config/*" "%h/.var/app/*/config/*/*" ];
     })
   ];
 }
