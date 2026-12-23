@@ -19,6 +19,22 @@
         "type": "github"
       }
     },
+    "creamlinux": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797637717,
+        "narHash": "sha256-poocddiJq9WxnyhBI3KRQpc2Q0GDJyBwY4bs2AZbx1I=",
+        "owner": "Novattz",
+        "repo": "creamlinux-installer",
+        "rev": "bf6d34ee90750f5ab236851985aa201cedba781c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Novattz",
+        "repo": "creamlinux-installer",
+        "type": "github"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": "nixpkgs-lib"
@@ -222,6 +238,7 @@
     "root": {
       "inputs": {
         "comfyui": "comfyui",
+        "creamlinux": "creamlinux",
         "flakes": "flakes",
         "home-manager": "home-manager",
         "minegrub-world-sel-theme": "minegrub-world-sel-theme",

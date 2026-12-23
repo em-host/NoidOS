@@ -1,9 +1,14 @@
 {
   "about": "Release information of this Noid-OS configuration, written by Nix Actions -> Publish changes. Do not edit it by hand.",
   "channel": "github:em-host/NoidOS",
-  "release": 4,
-  "date": "2026-12-08",
+  "release": 5,
+  "date": "2026-12-23",
   "notes": [
+    {
+      "release": 5,
+      "date": "2026-12-23",
+      "note": "Creamapi"
+    },
     {
       "release": 4,
       "date": "2026-12-08",
@@ -26,8 +31,8 @@
     }
   ],
   "files": {
-    "flake.lock": "57c31db6113e33395a97ea61263b5389fb487f8ffc915f764f1e4e3dcaaf4fd3",
-    "flake.nix": "cbccb80a24b1fb03efc904545585e045e265ee22949df4216d44ccdae2a04ae3",
+    "flake.lock": "fa5a48e1203fba2a3211e4d499497e9469fe944a67e10640bca71edfd85ee84b",
+    "flake.nix": "06a3fb29886a75a6f1c3e734200eed5997258b0c5cc53fceca9bf3202975d8cb",
     "lib/default.nix": "26ae438c5151a78c5c315293ea7f3ed4cccf0e84bd9d780943cfb1e7eceec2c7",
     "lib/flakes.nix": "e8df68378f55c68c5fc4c4937b2467f1e6bdd7148d1a6e3239e4347fc6c8f9e7",
     "lib/hardware.nix": "0cf453f2744c72bea4562ab608fc113a0911e576f02ea0b94834a77cc7a7cdf2",
@@ -93,7 +98,7 @@
     "modules/common/nix-actions/window.py": "e22201b95d0520db608f1218f1b2934c2551e994efdbd6c035576e86372ffb82",
     "modules/common/secrets.nix": "81922abb56915d035ef25c0019bf2efdd6700236b812c684166f76155e0c5e2e",
     "modules/common/shares.nix": "ea81baa2af2532b97915ade2c0d6aa72d9997927ca6f938a83882a785b89b818",
-    "modules/common/windows-compat.nix": "a922c024dcdfd37a63b59a350f131615e3349d08cc98f6b2381ff5d4e3f9096e",
+    "modules/common/windows-compat.nix": "66c928ff72d9300f823538a99f591f4450f7d663b2f8b2c9d0593952e9a888cb",
     "modules/default.nix": "82659b0612b04c82ae75eb955708a3d8f6f789c452ee2a07949d012465aace07",
     "modules/flakes/_template.nix": "5181e38b5f6098d8bf35cc03808ad1f52eb057c65121b22882edfa9634164c2f",
     "modules/flakes/default.nix": "43bb11890d945d478c0291aa5dcc2a437df0bf33a25ddccb0efaf596c65ef502",
