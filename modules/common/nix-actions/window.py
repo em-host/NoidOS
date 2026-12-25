@@ -4,9 +4,11 @@ import datetime
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+from urllib.parse import urlsplit
 
 import gi
 
@@ -15,10 +17,12 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 SETTINGS = json.loads(r"""@settings@""")
-# flakeDir, sync, publisher, scripts {rebuild, update, cleanup, install, publish}, cleanupText,
-# flakes, drives, appDrives, passwords, driveList {folder: {label, fsType, apps}}, locations [names]
+# flakeDir, sync, publisher, scripts {rebuild, update, cleanup, repair, install, publish}, cleanupText,
+# flakes, drives, appDrives, passwords, driveList {folder: {label, fsType, apps}}, locations [names],
+# tempApp, search {url, script}, backup, systemctl
 FLAKE = os.path.expanduser(SETTINGS["flakeDir"])
 USER_FILE = os.path.join(FLAKE, "hosts", "users", "user.nix")
+HOME = os.path.expanduser("~")
 
 
 def launch(command):
@@ -68,6 +72,10 @@ def when(stamp):
     if moment.date() == today - datetime.timedelta(days=1):
         return f"yesterday at {moment:%H:%M}"
     return f"{moment:%d %B %Y}"
+
+
+def short(path):
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
 
 
 def button(label, on_click, *classes, icon=None, tooltip=None):
@@ -169,6 +177,342 @@ class UpdateCard(Gtk.Box):
                 setattr(self, attr, callback)
 
 
+class TempApps(Adw.PreferencesGroup):
+    """Runs packages without installing them, through temp-app.py."""
+
+    def __init__(self, window):
+        super().__init__(title="Temp app",
+                         description="Try a program without installing it. When you close its window, everything it "
+                                     "started ends, and the next Clean up removes its files.")
+        self.window = window
+        self.tool = SETTINGS["tempApp"]
+        self.starting = {}  # name: its row
+        self.rows = []
+        self.shown = None
+        self.entry = Adw.EntryRow(title="Package name, for example gimp")
+        self.entry.add_suffix(button("Run", self.run_entry, "suggested-action"))
+        self.entry.connect("entry-activated", lambda *_: self.run_entry())
+        self.add(self.entry)
+
+    def run_entry(self):
+        name = self.entry.get_text().strip()
+        if name:
+            self.entry.set_text("")
+            self.run(name)
+
+    def run(self, name, searched=False):
+        if name in self.starting:
+            return
+        process = subprocess.Popen([self.tool, "start", "--json", name], stdout=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        row = Adw.ActionRow(use_markup=False, title=f"Looking for {name}...", subtitle="")
+        row.add_prefix(Adw.Spinner())
+        row.add_suffix(button("Cancel", lambda: os.killpg(process.pid, signal.SIGTERM), "flat"))  # the download too
+        self.starting[name] = row
+        self.add(row)
+        self.tell_search(name, True)
+
+        def work():
+            for line in process.stdout:
+                GLib.idle_add(self.on_status, name, searched, json.loads(line))
+            return process.wait()
+        in_background(work, lambda code: self.on_status(name, searched, {"state": "ended", "code": code}))
+
+    def on_status(self, name, searched, status):
+        row = self.starting.get(name)
+        if not row:
+            return
+        state = status["state"]
+        if state == "looking":
+            return
+        if state == "fetching":
+            row.set_title(f"Getting {status['name']} {status['version']} ready...")
+            row.set_subtitle("The first time it has to be downloaded.")
+            return
+        del self.starting[name]
+        self.remove(row)
+        self.tell_search(name, False)
+        if state == "started":
+            self.window.toast(f"{status['name']} is starting.")
+            self.refresh()
+        elif state == "failed":
+            self.on_failed(status, searched)
+        elif status["code"] != -signal.SIGTERM:
+            self.window.tell(f"{name} could not be started")
+
+    def on_failed(self, status, searched):
+        heading, body, suggestions = status["heading"], status["body"], status["suggestions"]
+        if searched and status["missing"]:
+            heading, body, suggestions = "This computer does not have it yet", (
+                "The search shows the newest packages. Rebuild & Update brings them to this computer."), []
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("close", "Close")
+        if status["missing"] and not searched and self.window.search:
+            dialog.add_response("search", "Open Nix search")
+        for name in reversed(suggestions):  # the last one ends up on top
+            dialog.add_response("run:" + name, f"Run {name}")
+        dialog.set_close_response("close")
+
+        def answered(_, response):
+            if response.startswith("run:"):
+                self.run(response[4:])
+            elif response == "search":
+                self.window.open_page("search")
+        dialog.connect("response", answered)
+        dialog.present(self.window)
+
+    def tell_search(self, name, busy):
+        if self.window.search:
+            self.window.search.show_busy(name, busy)
+
+    def refresh(self):
+        def done(result):
+            apps = result if isinstance(result, list) else []
+            if apps == self.shown:
+                return
+            self.shown = apps
+            for row in self.rows:
+                self.remove(row)
+            self.rows = []
+            for app in apps:
+                row = Adw.ActionRow(use_markup=False, title=app["name"], subtitle="Running")
+                row.add_prefix(Gtk.Image(icon_name="noid-media-playback-start-symbolic", css_classes=["dim-label"]))
+                row.add_suffix(button("Stop", lambda unit=app["unit"]: self.stop(unit)))
+                self.add(row)
+                self.rows.append(row)
+        in_background(lambda: json.loads(subprocess.run([self.tool, "list"], capture_output=True, text=True).stdout), done)
+
+    def stop(self, unit):
+        in_background(lambda: subprocess.run([self.tool, "stop", unit]), lambda _: self.refresh())
+
+
+class SearchPage(Adw.Bin):
+    """search.nixos.org. The browser engine only starts when the page is opened for the first time."""
+    WORLD = "noid"  # keeps the button's script apart from the page's own
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.web = None
+
+    def open(self):
+        if self.web:
+            return
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import WebKit
+        with open(SETTINGS["search"]["script"], encoding="utf-8") as f:
+            script = f.read()
+        content = WebKit.UserContentManager()
+        content.register_script_message_handler("tempApp", self.WORLD)
+        content.connect("script-message-received::tempApp",
+                        lambda _, value: self.window.temp_apps.run(value.to_string(), searched=True))
+        content.add_script(WebKit.UserScript.new_for_world(
+            script, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.END, self.WORLD, None, None))
+        # Drawn without the graphics card: WebKitGTK shows blank pages with some NVIDIA drivers.
+        settings = WebKit.Settings(hardware_acceleration_policy=WebKit.HardwareAccelerationPolicy.NEVER)
+        self.web = WebKit.WebView(user_content_manager=content, settings=settings,
+                                  network_session=WebKit.NetworkSession.new_ephemeral())
+        self.web.connect("decide-policy", self.on_link, WebKit)
+        self.web.connect("load-failed", self.on_load_failed)
+        self.offline = Adw.StatusPage(icon_name="noid-network-offline-symbolic", title="The search could not be opened",
+                                      description="Check the internet connection.")
+        self.offline.set_child(button("Try again", self.load, "pill", "suggested-action"))
+        self.offline.get_child().set_halign(Gtk.Align.CENTER)
+        self.load()
+
+    def load(self):
+        self.set_child(self.web)
+        self.web.load_uri(SETTINGS["search"]["url"])
+
+    def on_load_failed(self, _web, _event, uri, error):
+        # Leaving a page before it has loaded also counts as failed.
+        if uri.startswith(SETTINGS["search"]["url"].split("?")[0].rsplit("/", 1)[0]) and "cancel" not in error.message.lower():
+            self.set_child(self.offline)
+            return True
+        return False
+
+    def on_link(self, _web, decision, kind, WebKit):
+        if kind == WebKit.PolicyDecisionType.RESPONSE:
+            return False
+        uri = decision.get_navigation_action().get_request().get_uri()
+        target, home = urlsplit(uri), urlsplit(SETTINGS["search"]["url"])
+        if kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION and target.netloc in (home.netloc, ""):
+            return False
+        decision.ignore()
+        if target.scheme in ("http", "https"):
+            Gtk.UriLauncher.new(uri).launch(self.window, None, None)
+        return True
+
+    def show_busy(self, name, busy):
+        if self.web:
+            self.web.evaluate_javascript(f"noidTempApp({json.dumps(name)}, {json.dumps(busy)})", -1, self.WORLD, None, None, None)
+
+
+class Backup(Adw.PreferencesGroup):
+    """Settings and state of modules/common/backup.nix, through backup.py."""
+
+    def __init__(self, window):
+        super().__init__(title="Backup")
+        self.window = window
+        self.tool = SETTINGS.get("backup")
+        self.rows = []
+        self.shown = None
+        if self.tool:
+            self.set_description("Copies your folders to another drive every time the computer starts, quietly in the "
+                                 "background. Changed and deleted files are kept for a while too. Caches, the trash and "
+                                 "downloaded Steam games are left out.")
+        else:
+            self.add(Adw.ActionRow(use_markup=False, title="Backup is switched off", subtitle="module.backup.enable = false"))
+
+    def call(self, *args, then=None):
+        def done(result):
+            if isinstance(result, Exception) or result.returncode != 0:
+                self.window.tell("That did not work", str(result) if isinstance(result, Exception) else result.stderr.strip())
+            elif then:
+                then(result.stdout)
+        in_background(lambda: subprocess.run([self.tool, *args], capture_output=True, text=True), done)
+
+    def refresh(self):
+        if self.tool:
+            in_background(lambda: subprocess.run([self.tool, "show"], capture_output=True, text=True), self.show_state)
+
+    def show_state(self, result):
+        text = str(result) if isinstance(result, Exception) else result.stdout or result.stderr
+        if text == self.shown:
+            return
+        self.shown = text
+        for row in self.rows:
+            self.remove(row)
+        self.rows = []
+
+        def add(row):
+            self.add(row)
+            self.rows.append(row)
+
+        if isinstance(result, Exception) or result.returncode != 0:
+            row = Adw.ActionRow(use_markup=False, title="The backup settings could not be read", subtitle=text.strip())
+            row.set_subtitle_lines(0)
+            row.add_prefix(Gtk.Image(icon_name="noid-dialog-warning-symbolic", css_classes=["warning"]))
+            row.add_suffix(button("Open", lambda: self.window.open_path(os.path.join(FLAKE, "hosts", "backup.nix"))))
+            add(row)
+            return
+        state = json.loads(text)
+        saved, applied, status = state["saved"], state["applied"], state["status"]
+        ready = bool(saved["target"] and saved["folders"])
+        if (saved if ready else None) != applied and (ready or applied):
+            row, _ = action_row("Rebuild to use these settings" if ready else "Rebuild to stop the backups",
+                                "The computer still works with the earlier ones." if applied else
+                                "After that, the first backup starts by itself.",
+                                "noid-dialog-warning-symbolic", "Rebuild",
+                                lambda: self.window.start([SETTINGS["scripts"]["rebuild"]], "Rebuild opened in a terminal window."),
+                                "suggested-action")
+            add(row)
+        if applied:
+            add(self.status_row(status, state))
+
+        row, _ = action_row("Where to", short(saved["target"]) if saved["target"] else "Choose a folder, best on another drive.",
+                            "noid-drive-multidisk-symbolic", "Change" if saved["target"] else "Choose", self.choose_target)
+        add(row)
+        missing = [f for f in state["usual"] if f not in saved["folders"]]
+        if not saved["folders"] and missing:
+            row, _ = action_row("Back up the usual folders", ", ".join(os.path.basename(f) for f in missing),
+                                "noid-folder-symbolic", "Add", lambda: self.call("add", *missing, then=self.saved))
+            add(row)
+        row, _ = action_row("Back up a folder", "Everything in it is copied.", "noid-list-add-symbolic", "Choose", self.choose_folder)
+        add(row)
+        for folder in saved["folders"]:
+            row = Adw.ActionRow(use_markup=False, title=short(folder))
+            row.add_prefix(Gtk.Image(icon_name="noid-folder-symbolic", css_classes=["dim-label"]))
+            row.add_suffix(button(None, lambda f=folder: self.call("remove", f, then=self.saved), "flat",
+                                  icon="noid-list-remove-symbolic", tooltip="Do not back this folder up any more"))
+            add(row)
+
+    def status_row(self, status, state):
+        result, good = status.get("result"), when(status.get("lastGood"))
+        icon, colour = "noid-emblem-ok-symbolic", "success"
+        if result is None:
+            icon, colour, title, detail = "noid-document-open-recent-symbolic", "dim-label", "No backup yet", "The first one starts by itself."
+        elif result == "running":
+            icon, colour, title = "noid-emblem-synchronizing-symbolic", "accent", "Backing up..."
+            detail = f"{short(status['folder'])}, {status['percent']} %" if "percent" in status else "Looking at what changed."
+        elif result == "done":
+            copied = status["copied"]
+            title = f"Last backup {when(status['time'])}"
+            detail = f"{copied} file{'s' if copied != 1 else ''} copied." if copied else "Nothing had changed."
+        else:
+            icon, colour = "noid-dialog-warning-symbolic", "warning"
+            title = "The last backup was cut off" if result == "interrupted" else "The last backup did not work"
+            detail = (status.get("detail") or "The next one goes on from there.") + "\n" + \
+                (f"The last good one was {good}." if good else "There is no good one yet.")
+        row = Adw.ActionRow(use_markup=False, title=title, subtitle=detail)
+        row.set_subtitle_lines(0)
+        row.add_prefix(Gtk.Image(icon_name=icon, css_classes=[colour]))
+        problems = status.get("problems") if result == "done" else 0
+        if problems:
+            row.set_subtitle(f"{detail} {problems} could not be backed up.")
+            row.add_suffix(button("Show", lambda: self.window.open_path(state["problems"])))
+        if state["copies"]:
+            row.add_suffix(button("Open", lambda: self.window.open_path(state["copies"]),
+                                  tooltip="Open the backup, to get a file back"))
+        if result == "running":
+            row.add_suffix(button("Stop", lambda: self.service("stop", "The next backup goes on from there.")))
+        else:
+            row.add_suffix(button("Back up now", lambda: self.service("start", "The backup is running in the background.")))
+        return row
+
+    def saved(self, _output):
+        self.refresh()
+
+    def service(self, verb, note):
+        def done(result):
+            worked = not isinstance(result, Exception) and result.returncode == 0
+            self.window.toast(note if worked else "That did not work. Rebuild, then try again.")
+            self.refresh()
+        in_background(lambda: subprocess.run([SETTINGS["systemctl"], verb, "--no-block", "noid-backup.service"],
+                                             capture_output=True, text=True), done)
+
+    def choose_folder(self):
+        dialog = Gtk.FileDialog(title="Which folder should be backed up?", initial_folder=Gio.File.new_for_path(HOME))
+        dialog.select_folder(self.window, None, self.with_folder(lambda folder: self.call("add", folder, then=self.saved)))
+
+    def choose_target(self):
+        start = "/mnt" if os.path.isdir("/mnt") else HOME
+        dialog = Gtk.FileDialog(title="Where should the backups go?", initial_folder=Gio.File.new_for_path(start))
+        dialog.select_folder(self.window, None, self.with_folder(
+            lambda folder: self.call("check-target", folder, then=lambda text: self.confirm_target(json.loads(text)))))
+
+    def with_folder(self, use):
+        def chosen(dialog, result):
+            try:
+                folder = dialog.select_folder_finish(result)
+            except GLib.Error:  # closed without choosing
+                return
+            use(folder.get_path())
+        return chosen
+
+    def confirm_target(self, checked):
+        folder = checked["folder"]
+
+        def use(*options):
+            self.call("set-target", folder, *options, then=self.saved)
+
+        def existing():
+            if checked["existing"]:
+                self.window.confirm("There is a backup here already",
+                                    "Go on with it if it is this computer's. Two computers cannot share one.",
+                                    "Go on with it", use, extra=("Start a new one", lambda: use("--new")))
+            else:
+                use()
+
+        if checked["sameDrive"]:
+            self.window.confirm("This is the same drive your files are on",
+                                "A backup here helps when you delete or change something by accident, but it is gone too "
+                                "when the drive breaks. A folder on another drive is safer.",
+                                "Use it anyway", existing, Adw.ResponseAppearance.DESTRUCTIVE)
+        else:
+            existing()
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Nix Actions", default_width=980, default_height=720)
@@ -193,14 +537,19 @@ class Window(Adw.ApplicationWindow):
         content_view.set_content(self.pages)
         self.content_page = Adw.NavigationPage(title="Updates", child=content_view)
 
+        self.search = SearchPage(self) if SETTINGS.get("search") else None
+        self.temp_apps = TempApps(self)
+        self.backup = Backup(self)
         categories = [
             ("updates", "Updates", "noid-software-update-available-symbolic", self.build_updates()),
             ("nix", "Nix features", "noid-utilities-terminal-symbolic", self.build_nix()),
+            *([("search", "Nix search", "noid-system-search-symbolic", self.search)] if self.search else []),
             ("setup", "Additional setup", "noid-preferences-system-symbolic", self.build_setup()),
         ]
         sidebar = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         sidebar.add_css_class("navigation-sidebar")
         self.titles = {}
+        self.sidebar_rows = {}
         for name, title, icon, page in categories:
             self.pages.add_named(page, name)
             self.titles[name] = title
@@ -211,8 +560,10 @@ class Window(Adw.ApplicationWindow):
             box.append(Gtk.Label(label=title, xalign=0))
             row.set_child(box)
             sidebar.append(row)
+            self.sidebar_rows[name] = row
         sidebar.connect("row-activated", lambda _, row: self.open_page(row.name))
         sidebar.select_row(sidebar.get_row_at_index(0))
+        self.sidebar = sidebar
 
         sidebar_view = Adw.ToolbarView()
         sidebar_view.add_top_bar(Adw.HeaderBar())
@@ -224,13 +575,29 @@ class Window(Adw.ApplicationWindow):
         self.connect("notify::is-active", self.on_focus)
         self.refresh_updates()
         self.refresh_flakes()
+        GLib.timeout_add_seconds(3, self.refresh_page)
 
     def open_page(self, name):
+        self.sidebar.select_row(self.sidebar_rows[name])
         self.pages.set_visible_child_name(name)
         self.content_page.set_title(self.titles[name])
         self.split.set_show_content(True)
+        if name == "search":
+            self.search.open()
+        self.refresh_page()
+
+    def refresh_page(self):
+        """What changes by itself: the temp apps that are running, and how the backup is doing."""
+        if self.is_active():
+            page = self.pages.get_visible_child_name()
+            if page == "nix":
+                self.temp_apps.refresh()
+            elif page == "setup":
+                self.backup.refresh()
+        return GLib.SOURCE_CONTINUE
 
     def on_focus(self, *_):
+        self.refresh_page()
         if self.is_active() and self.started_something:
             self.started_something = False
             self.refresh_updates(online=False)
@@ -245,6 +612,11 @@ class Window(Adw.ApplicationWindow):
         self.started_something = True
         if note:
             self.toast(note)
+
+    def tell(self, heading, body=""):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("close", "Close")
+        dialog.present(self)
 
     def confirm(self, heading, body, ok, on_ok, appearance=Adw.ResponseAppearance.SUGGESTED, extra=None):
         dialog = Adw.AlertDialog(heading=heading, body=body)
@@ -291,6 +663,12 @@ class Window(Adw.ApplicationWindow):
         self.cleanup_row, _ = action_row("Clean up", SETTINGS["cleanupText"], "noid-user-trash-symbolic", "Clean up",
                                          lambda: self.start([scripts["cleanup"]], "Clean up opened in a terminal window."))
         maintenance.add(self.cleanup_row)
+        row, _ = action_row("Repair",
+                            "When something is broken or a rebuild keeps failing: checks the drives, every program and "
+                            "the boot files, and replaces what is damaged. Your own files are not changed. Can take "
+                            "half an hour.", "noid-applications-engineering-symbolic", "Repair",
+                            lambda: self.start([scripts["repair"]], "Repair opened in a terminal window."))
+        maintenance.add(row)
         if scripts.get("iso"):
             row, _ = action_row("Generate ISO",
                                 "Build the install ISO from this folder, to set up Noid-OS on another computer. "
@@ -489,6 +867,7 @@ class Window(Adw.ApplicationWindow):
 
     def build_nix(self):
         page = Adw.PreferencesPage()
+        page.add(self.temp_apps)
 
         settings = Adw.PreferencesGroup(title="This computer's settings")
         row, _ = action_row("Open user.nix",
@@ -568,6 +947,7 @@ class Window(Adw.ApplicationWindow):
         else:
             drives.add(Adw.ActionRow(use_markup=False, title="Drives is switched off", subtitle="module.drives.enable = false"))
         page.add(drives)
+        page.add(self.backup)
 
         apps = Adw.PreferencesGroup(title="Apps")
         locations = SETTINGS.get("locations", [])

@@ -3,7 +3,7 @@
 
     noid-sync gui | back | publish | status
     noid-sync check [--offline] | stage STORE | stage-back | set-channel ADDRESS   (for the Nix Actions window)
-    noid-sync apply | restore | finish      (run by rebuild.sh in "sync" mode)
+    noid-sync apply | restore [--retry] | finish      (run by rebuild.sh in "sync" mode)
 """
 import contextlib
 import datetime
@@ -480,7 +480,8 @@ def apply():
     print("settings (hosts/) were left as they are.")
     return 0
 
-def restore():
+def restore(retry=False):
+    """retry: the release stays ready to install, so the next apply() can try it again."""
     if not os.path.isfile(os.path.join(BACKUP, "flake.nix")):
         print("There is no copy to put back.")
         return 1
@@ -494,7 +495,11 @@ def restore():
         print(f"Putting the previous files back did not work: {e}")
         print(f"They are kept in {BACKUP}.")
         return 1
-    for path in (PENDING, INCOMING, BACKUP):
+    pending = read_json(PENDING)
+    if retry and pending:
+        pending.pop("backupDone", None)
+        write_atomic(PENDING, json.dumps(pending, indent=2) + "\n")
+    for path in (BACKUP,) if retry else (PENDING, INCOMING, BACKUP):
         if os.path.lexists(path):
             remove(path)
     print("Your previous files are back in place: this computer stays on the release it had.")
@@ -928,7 +933,7 @@ def main(argv):
         if command == "apply":
             return apply()
         if command == "restore":
-            return restore()
+            return restore(retry="--retry" in argv)
         if command == "finish":
             return finish()
         if command == "status":

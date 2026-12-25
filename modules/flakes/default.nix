@@ -31,8 +31,28 @@ let
           Fix the list in ${flakeLib.show spec.file}''))
       wanted;
 
+  # callPackage fits both a package.nix ({ lib, stdenv, ... }:) and the usual default.nix
+  # ({ pkgs ? import <nixpkgs> { } }:), because pkgs contains itself as pkgs.pkgs.
+  programFrom = name: spec: file:
+    let
+      path = "${flakeOf name}/${file}";
+      program = pkgs.callPackage path { };
+    in
+    if !(builtins.pathExists path) then
+      throw ''
+        "${name}" has no file called "${file}".
+        Fix the list in ${flakeLib.show spec.file}''
+    else if !(lib.isDerivation program) then
+      throw ''
+        The file "${file}" of "${name}" does not make a program.
+        Fix the list in ${flakeLib.show spec.file}''
+    else program;
+
   programsOf = name: spec:
-    pick name spec "program" ((flakeOf name).packages.${system} or { }) spec.packages;
+    if spec.flake then
+      pick name spec "program" ((flakeOf name).packages.${system} or { }) spec.packages
+    else
+      map (programFrom name spec) spec.packages;
   overlaysOf = name: spec:
     pick name spec "overlay" ((flakeOf name).overlays or { }) spec.overlays;
   modulesOf = name: spec:

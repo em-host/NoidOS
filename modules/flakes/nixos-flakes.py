@@ -99,6 +99,11 @@ def innermost_error(text: str) -> str:
             note = f"\n(in {where.group(1)}, line {where.group(2)})"
     return (first.strip() + "\n" + body).strip() + note
 
+def lacks_flake(stderr: str) -> bool:
+    lowered = clean(stderr).lower()
+    return any(n in lowered for n in ("flake.nix' does not exist", "does not contain a 'flake.nix'",
+                                      "does not contain a flake.nix"))
+
 def nix_error(stderr: str) -> str:
     """Turn a Nix error into something a person can read."""
     text = clean(stderr)
@@ -107,7 +112,7 @@ def nix_error(stderr: str) -> str:
     def has(*needles: str) -> bool:
         return any(n in lowered for n in needles)
 
-    if has("flake.nix' does not exist", "does not contain a 'flake.nix'", "does not contain a flake.nix"):
+    if lacks_flake(stderr):
         return "That link does not lead to a flake: there is no flake.nix in it."
     if has("http error 404", "returned error: 404", "repository not found", "does not exist (404)") \
             or re.search(r"repository '[^']*' not found", lowered):
@@ -241,11 +246,13 @@ class Offer:
     overlays: list[str] = field(default_factory=list)
     modules: list[str] = field(default_factory=list)
     cache: dict[str, list[str]] | None = None
+    flake: bool = True
 
     def as_json(self) -> dict:
         return {
             "ref": self.ref,
             "locked": self.locked,
+            "flake": self.flake,
             "description": self.description,
             "packages": [{"name": n, "description": d} for n, d in self.packages.items()],
             "overlays": self.overlays,
@@ -306,12 +313,52 @@ def _output_names(ref: str, attr: str, apply: str) -> dict | list:
         return {} if apply == PACKAGES_APPLY else []
     raise Problem(f"Could not look inside that flake.\n\n{nix_error(result.stderr)}")
 
-def inspect(link: str) -> Offer:
+# Only looks at the name, so nothing the program is made from is downloaded yet.
+PROGRAM_EXPR = """
+let
+  nixpkgs = (builtins.getFlake %s).inputs.nixpkgs;
+  pkgs = import nixpkgs { system = %s; config.allowUnfree = true; };
+  program = pkgs.callPackage %s { };
+in
+if pkgs.lib.isDerivation program
+then { name = program.name; description = program.meta.description or ""; }
+else null
+"""
+
+NOT_PROGRAMS = {"flake.nix", "shell.nix", "release.nix", "module.nix"}
+
+def inspect_project(cfg: Config, ref: str) -> Offer:
+    """What a project without a flake.nix offers: the Nix files in it that make a program."""
+    got = json.loads(need(nix(["flake", "prefetch", "--json", ref]), "Could not open that link.").stdout)
+    source = Path(got["storePath"])
+    files = sorted((p.name for p in source.glob("*.nix")
+                    if p.name not in NOT_PROGRAMS and re.fullmatch(r"\w[\w.-]*", p.name, re.ASCII)),
+                   key=lambda n: (n != "default.nix", n != "package.nix", n))
+    offer = Offer(ref=ref, locked=got["storePath"], flake=False)
+    seen, reason = set(), ""
+    for name in files[:8]:
+        result = nix(["eval", "--json", "--impure", "--expr", PROGRAM_EXPR % (
+            nix_string(str(cfg.root)), nix_string(host_system()), nix_string(str(source / name)))])
+        if result.returncode != 0:
+            reason = reason or f"\n\nTrying {name} gave this:\n{nix_error(result.stderr)}"
+            continue
+        program = json.loads(result.stdout)
+        if program and program["name"] not in seen:
+            seen.add(program["name"])
+            about = " ".join(program["description"].split())
+            offer.packages[name] = f"{program['name']}: {about}" if about else program["name"]
+    if not offer.packages:
+        raise Problem("That project cannot be added here: it has no flake.nix, and no other Nix "
+                      "file in it makes a program. Look for the program in the app store, or ask "
+                      f"its author how to install it on NixOS.{reason}")
+    return offer
+
+def inspect(cfg: Config, link: str) -> Offer:
     ref = normalize_link(link)
-    meta = need(
-        nix(["flake", "metadata", "--json", ref]),
-        "Could not open that link.",
-    )
+    meta = nix(["flake", "metadata", "--json", ref])
+    if meta.returncode != 0 and lacks_flake(meta.stderr):
+        return inspect_project(cfg, ref)
+    need(meta, "Could not open that link.")
     info = json.loads(meta.stdout)
     locked = info.get("url") or ref
     offer = Offer(ref=ref, locked=locked,
@@ -344,8 +391,9 @@ def inspect(link: str) -> Offer:
 def default_choice(offer: Offer) -> dict:
     """What to tick by default: the main program, and the download server."""
     names = list(offer.packages)
-    if "default" in names:
-        chosen = ["default"]
+    main = "default" if offer.flake else "default.nix"
+    if main in names:
+        chosen = [main]
     elif len(names) == 1:
         chosen = names
     else:
@@ -528,6 +576,9 @@ def render_spec(offer: Offer, choice: dict, today: datetime.date | None = None) 
         host = "github.com" if page.group(1) == "github" else "gitlab.com"
         lines.append(f"# More about it: https://{host}/{page.group(2)}/{page.group(3)}")
     lines += ["{", f"  url = {nix_string(offer.ref)};", ""]
+    if not offer.flake:
+        lines += ["  # This project has no flake.nix, so packages names the Nix files in it to install.",
+                  "  flake = false;", ""]
 
     def block(key: str, items: list[str], comment: str) -> None:
         if items:
@@ -537,9 +588,10 @@ def render_spec(offer: Offer, choice: dict, today: datetime.date | None = None) 
             lines.append(f"  # {key} = [ ];")
 
     block("packages", choice["packages"], "Programs to install.")
-    block("overlays", choice["overlays"], "Overlays to apply.")
-    block("modules", choice["modules"], "NixOS modules to import.")
-    lines.append("")
+    if offer.flake:
+        block("overlays", choice["overlays"], "Overlays to apply.")
+        block("modules", choice["modules"], "NixOS modules to import.")
+        lines.append("")
     if choice.get("cache") and offer.cache:
         subs = "\n".join(f"      {nix_string(s)}" for s in offer.cache["substituters"])
         keys = "\n".join(f"      {nix_string(k)}" for k in offer.cache["keys"])
@@ -557,7 +609,7 @@ def add(cfg: Config, link: str, *, name: str | None = None, choice: dict | None 
         offer: Offer | None = None) -> str:
     """Add a flake. Returns its name. Nothing is left half done if it fails."""
     cfg.check()
-    offer = offer or inspect(link)
+    offer = offer or inspect(cfg, link)
     choice = choice or default_choice(offer)
 
     for key, offered in (("packages", offer.packages), ("overlays", offer.overlays),
@@ -720,7 +772,7 @@ def gui_add(cfg: Config, link: str) -> bool:
     try:
         ref = normalize_link(link)
         with busy("Add a Flake", f"Looking at {ref}\nThis can take a minute the first time."):
-            offer = inspect(ref)
+            offer = inspect(cfg, ref)
         name = unique_name(cfg, suggest_name(offer.ref), set(cfg.load()["specs"]))
         chosen = pick_things(name, offer)
         if chosen is None:
@@ -866,13 +918,13 @@ def main(argv: list[str] | None = None) -> int:
         if command == "gui":
             gui(cfg, getattr(args, "link", None))
         elif command == "inspect":
-            offer = inspect(args.link)
+            offer = inspect(cfg, args.link)
             if args.json:
                 print(json.dumps(offer.as_json(), indent=2))
             else:
                 show_offer(offer)
         elif command == "add":
-            offer = inspect(args.link)
+            offer = inspect(cfg, args.link)
             choice = default_choice(offer)
             if args.package:
                 choice["packages"] = (list(offer.packages) if args.package == ["all"]

@@ -24,7 +24,7 @@ let
     toJSON
     ;
 
-  settings = [ "url" "packages" "overlays" "modules" "cache" "config" ];
+  settings = [ "url" "flake" "packages" "overlays" "modules" "cache" "config" ];
 
   reserved = [ "enable" "package" "nixpkgs" "self" ];
 
@@ -82,6 +82,9 @@ let
 
       unknown = filter (k: !(elem k settings)) (attrNames raw);
 
+      flake = raw.flake or true;
+      nixFile = p: match "[A-Za-z0-9_][A-Za-z0-9._/-]*[.]nix" p != null && match ".*[.][.].*" p == null;
+
       cache = raw.cache or null;
       cacheOk = c:
         isAttrs c
@@ -110,6 +113,12 @@ let
           A flake file may only contain: ${concatStringsSep ", " settings}.''
     else if !(isString raw.url && match safe raw.url != null) then
       problem "\"url\" must be the flake's link in quotes, like \"github:owner/repository\"."
+    else if !(elem flake [ true false ]) then
+      problem "\"flake\" must be true or false."
+    else if !flake && (listOf "overlays" != [ ] || listOf "modules" != [ ]) then
+      problem "\"overlays\" and \"modules\" only work with flakes, so they cannot be used with flake = false."
+    else if !flake && !(all nixFile (listOf "packages")) then
+      problem "with flake = false, \"packages\" must name Nix files of the project, like [ \"default.nix\" ]."
     else if !(cache == null || cacheOk cache) then
       problem ''
         "cache" must look like this:
@@ -121,7 +130,7 @@ let
       problem "\"config\" must be a set of NixOS settings (or a function that returns one)."
     else
       {
-        inherit name file cache config;
+        inherit name file flake cache config;
         url = raw.url;
         packages = listOf "packages";
         overlays = listOf "overlays";
@@ -160,7 +169,11 @@ let
         ""
         "  inputs = {"
       ]
-      ++ map (name: "    ${name}.url = ${toJSON found.${name}.url};") (attrNames found)
+      ++ concatLists (map
+        (name:
+          [ "    ${name}.url = ${toJSON found.${name}.url};" ]
+          ++ (if found.${name}.flake then [ ] else [ "    ${name}.flake = false;" ]))
+        (attrNames found))
       ++ [
         "  };"
         ""
@@ -173,7 +186,7 @@ let
   describe = found:
     mapAttrs
       (_: s: {
-        inherit (s) url packages overlays modules cache;
+        inherit (s) url flake packages overlays modules cache;
         file = toString s.file;
         hasConfig = s.config != { };
       })

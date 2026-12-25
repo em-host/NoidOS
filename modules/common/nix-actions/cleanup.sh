@@ -24,15 +24,21 @@ free_before=$(free_bytes)
 
 echo "Step 1 of 3: removing old system versions and programs nobody uses..."
 read -r -a gc_args <<<"$gc_options" # a list of options, so split it into words
-/run/wrappers/bin/sudo "$collect_garbage" "${gc_args[@]}" ||
-  stop "Cleaning up failed. Scroll up to see why. Nothing else was done."
+removed=0
+/run/wrappers/bin/sudo "$collect_garbage" "${gc_args[@]}" || removed=$?
 echo
 
+# Also after a failure: versions that are already gone must not stay in the boot menu.
 echo "Step 2 of 3: updating the boot menu..."
 if ! /run/wrappers/bin/sudo "$switch_config" boot; then
   echo "The boot menu could not be updated. It will be updated the next time you rebuild."
 fi
 echo
+
+if [ "$removed" -ne 0 ]; then
+  echo "Not everything could be cleaned up (scroll up to see why). The computer works as before."
+  stop "A damaged file is the usual reason. Run Repair (Nix Actions -> Updates), it takes care of that."
+fi
 
 echo "Step 3 of 3: letting identical files share their space (this can take a few minutes)..."
 status=0

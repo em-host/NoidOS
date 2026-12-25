@@ -32,7 +32,7 @@ cd "$flake_dir"
 
 lock_files=("$flake_dir/flake.lock" "$flake_dir/hosts/flakes/registry/flake.lock")
 saved_locks=$(mktemp -d)
-trap 'rm -rf "$saved_locks"' EXIT
+release() { rm -rf "$saved_locks"; }
 
 restore_locks() {
   local i=0 file
@@ -47,8 +47,17 @@ restore_locks() {
 undo_changes() {
   case "$mode" in
     update) restore_locks ;;
-    sync) "$sync" restore || true ;;
+    sync) "$sync" restore --retry || true ;;
   esac
+}
+
+failed() {
+  if [ "$#" -gt 0 ]; then
+    echo
+    printf '%s\n' "$@"
+  fi
+  retry_or_close
+  exit 1
 }
 
 if [ "$mode" = sync ]; then
@@ -59,7 +68,7 @@ fi
 if [ -n "$flakes_tool" ]; then
   "$flakes_tool" --dir "$flake_dir" sync || {
     undo_changes
-    stop "The added flakes could not be made ready, so nothing was rebuilt."
+    failed "The added flakes could not be made ready, so nothing was rebuilt."
   }
 fi
 
@@ -81,7 +90,7 @@ if [ "$mode" = update ]; then
   fi
   if [ "$update_ok" -ne 0 ]; then
     restore_locks
-    stop "The updates could not be fetched. Check your internet connection. Nothing was changed."
+    failed "The updates could not be fetched. Check your internet connection. Nothing was changed."
   fi
   echo
 fi
@@ -90,7 +99,7 @@ fi
 "$nix" --extra-experimental-features "nix-command flakes" --option warn-dirty false flake lock ||
   {
     undo_changes
-    stop "The lock file could not be completed. Check your internet connection."
+    failed "The lock file could not be completed. Check your internet connection."
   }
 
 # Caches the new configuration adds only reach nix.conf after this rebuild, so pass them
@@ -151,13 +160,17 @@ else
     sync)
       echo "The new release did not work on this computer (exit code $status). Scroll up to"
       echo "see why."
-      "$sync" restore || true
+      "$sync" restore --retry || true
       echo "Let whoever looks after this system know; a photo of the error above helps."
       ;;
     *)
       echo "The rebuild failed (exit code $status). Scroll up to see why."
       ;;
   esac
+  echo
+  echo "A download that broke off often works the second time. If the same error comes"
+  echo "back, run Repair (Nix Actions -> Updates) and then try again."
+  failed
 fi
 
 pause

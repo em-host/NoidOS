@@ -1,4 +1,4 @@
-{ mod, config, lib, pkgs, ... }:
+{ mod, config, lib, pkgs, inputs, ... }:
 
 let
   cfg = config.module.nix-actions;
@@ -114,6 +114,46 @@ let
     "@numfmt@" = q "${pkgs.coreutils}/bin/numfmt";
   };
 
+  flatpak = "${config.services.flatpak.package or pkgs.flatpak}/bin/flatpak";
+
+  repair = terminalScript "nix-actions-repair" "repair.sh" {
+    "@flakeDir@" = q config.myOS.flakeDir;
+    "@gcOptions@" = q gcOptions;
+    "@collectGarbage@" = q "${nix}/bin/nix-collect-garbage";
+    "@nixStore@" = q "${nix}/bin/nix-store";
+    "@smartctl@" = q "${pkgs.smartmontools}/bin/smartctl";
+    "@btrfs@" = q "${pkgs.btrfs-progs}/bin/btrfs";
+    "@tune2fs@" = q "${pkgs.e2fsprogs}/bin/tune2fs";
+    "@awk@" = q "${pkgs.gawk}/bin/awk";
+    "@flatpak@" = q (lib.optionalString config.services.flatpak.enable flatpak);
+    "@locations@" = lib.escapeShellArgs (builtins.attrNames appLocations);
+  };
+
+  tempApp = pkgs.writeScript "noid-temp-app" (
+    builtins.replaceStrings
+      [ "#!/usr/bin/env python3" "@settings@" ]
+      [
+        "#!${pkgs.python3.withPackages (ps: [ ps.python-xlib ])}/bin/python3"
+        (builtins.toJSON {
+          nix = "${nix}/bin/nix";
+          nixpkgs = "${inputs.nixpkgs}";
+          expression = "${assets + "/temp-app.nix"}";
+          systemdRun = "${config.systemd.package}/bin/systemd-run";
+          systemctl = "${config.systemd.package}/bin/systemctl";
+          bash = "${pkgs.bashInteractive}/bin/bash";
+          # In a process of its own. Otherwise a terminal that is already open runs the command,
+          # where Temp app cannot end what it leaves behind.
+          terminal = [ (builtins.head terminal) ]
+            ++ lib.optional isPlasma "--separate"
+            ++ lib.optional isGnome "--gapplication-app-id=org.noid.TempApp"
+            ++ [ "-e" ];
+        })
+      ]
+      (builtins.readFile (assets + "/temp-app.py"))
+  );
+
+  backupOn = config.module.backup.enable or false;
+
   drives = pkgs.writeScript "nix-actions-drives" (
     builtins.replaceStrings
       [ "#!/usr/bin/env python3" "@settings@" ]
@@ -171,7 +211,7 @@ let
         "#!${pkgs.python3}/bin/python3"
         (builtins.toJSON {
           zenity = "${pkgs.zenity}/bin/zenity";
-          flatpak = "${config.services.flatpak.package or pkgs.flatpak}/bin/flatpak";
+          inherit flatpak;
           locations = appLocations;
           declared = map (a: if builtins.isString a then a else a.appId or "")
             ((appStore.apps or [ ]) ++ (appStore.extraPackages or [ ]));
@@ -213,6 +253,7 @@ let
             rebuild = "${rebuild}";
             update = "${update}";
             cleanup = "${cleanup}";
+            repair = "${repair}";
             install = "${installRelease}";
             publish = if syncOn && publisher then "${publish}" else null;
             iso = if isoOn then "${isoBuilder}" else null;
@@ -223,6 +264,13 @@ let
           passwords = lib.optionalString passwordsOn "${passwords}";
           driveList = lib.mapAttrs (_: d: { inherit (d) label fsType apps; }) (config.myOS.drives or { });
           locations = lib.mapAttrsToList (_: l: l.name) appLocations;
+          tempApp = "${tempApp}";
+          search = if cfg.search then {
+            url = "https://search.nixos.org/packages?channel=unstable";
+            script = "${assets + "/search.js"}";
+          } else null;
+          backup = lib.optionalString backupOn "${config.module.backup.tool}";
+          systemctl = "${config.systemd.package}/bin/systemctl";
         })
       ]
       (builtins.readFile (assets + "/window.py"))
@@ -233,20 +281,23 @@ let
     version = "1";
     dontUnpack = true;
     nativeBuildInputs = [ pkgs.wrapGAppsHook4 pkgs.gobject-introspection ];
-    buildInputs = [ pkgs.gtk4 pkgs.libadwaita ];
+    buildInputs = [ pkgs.gtk4 pkgs.libadwaita ]
+      ++ lib.optionals cfg.search [ pkgs.webkitgtk_6_0 pkgs.glib-networking ];
     installPhase = ''
       install -Dm755 ${windowScript} $out/bin/nix-actions-window
     '';
   };
 
   menuCommand = lib.extendDerivation true
-    { scripts = { inherit rebuild update cleanup drives passwords secretWriter installRelease syncTool releases publish appDrivesTool appMover appDrives window windowScript isoBuilder; }; }
+    { scripts = { inherit rebuild update cleanup repair tempApp drives passwords secretWriter installRelease syncTool releases publish appDrivesTool appMover appDrives window windowScript isoBuilder; }; }
     (pkgs.writeShellScriptBin "nix-actions" (fill
       {
         "@window@" = q "${window}/bin/nix-actions-window";
         "@rebuild@" = q "${rebuild}";
         "@update@" = q "${update}";
         "@cleanup@" = q "${cleanup}";
+        "@repair@" = q "${repair}";
+        "@tempApp@" = q "${tempApp}";
         "@drives@" = q (lib.optionalString drivesOn "${drives}");
         "@passwords@" = q (lib.optionalString passwordsOn "${passwords}");
         "@appDrives@" = q (lib.optionalString appDrivesOn "${appDrives}");
@@ -267,14 +318,14 @@ let
     icon = if isCosmic then "nix-actions" else "system-software-update";
     terminal = false;
     categories = [ "System" "Settings" "PackageManager" ];
-    keywords = [ "nix" "nixos" "rebuild" "update" "upgrade" "release" "publish" "flake" "clean" "garbage" "disk space" ];
+    keywords = [ "nix" "nixos" "rebuild" "update" "upgrade" "release" "publish" "flake" "clean" "garbage" "disk space" "repair" "backup" "search" "try" ];
   };
 
   gnomeExtensionUuid = "nixos-rebuild-button@nixos-config";
 
   gnomeExtension = pkgs.stdenvNoCC.mkDerivation {
     pname = "gnome-shell-extension-nixos-rebuild-button";
-    version = "2";
+    version = "3";
     src = assets + "/gnome";
     dontConfigure = true;
     dontBuild = true;
@@ -372,6 +423,16 @@ in
 
   options.module.nix-actions.enable =
     mod.enableByDefault "the \"Nix Actions\" menu (rebuild, update, add a flake, clean up) and its panel button";
+
+  options.module.nix-actions.search = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = ''
+      The Nix search page in Nix Actions: search.nixos.org, with a "Temp app"
+      button on every package. It needs the browser engine WebKitGTK, which
+      Foliate from the default apps uses too.
+    '';
+  };
 
   options.module.sync.enable =
     mod.enableByDefault "releases in Nix Actions: Noid-OS Update (or Publish changes, see myOS.sync.publish)";

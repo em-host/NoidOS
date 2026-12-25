@@ -27,6 +27,8 @@ in
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
       nix.settings.experimental-features = [ "nix-command" "flakes" ];
+      # Nix runs git from PATH while it evaluates a package that uses builtins.fetchGit.
+      programs.git.enable = default true;
       # Builds (rebuilds, updates, the ISO) only get CPU and disk time the desktop leaves free.
       nix.daemonCPUSchedPolicy = default "batch";
       nix.daemonIOSchedClass = default "idle";

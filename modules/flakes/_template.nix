@@ -4,6 +4,10 @@
 
   packages = [ "default" ];
 
+  # For a project without a flake.nix; packages then names the Nix files in it to install.
+  # flake = false;
+  # packages = [ "default.nix" ];
+
   # overlays = [ "default" ];
 
   # modules = [ "default" ];

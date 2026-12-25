@@ -4,6 +4,8 @@ window=@window@
 rebuild=@rebuild@
 update=@update@
 cleanup=@cleanup@
+repair=@repair@
+temp_app=@tempApp@
 drives=@drives@      # empty when the drives module is switched off
 passwords=@passwords@ # empty when no secrets are declared
 app_drives=@appDrives@ # empty when there is no other drive for apps
@@ -24,11 +26,14 @@ Without an action, the Nix Actions window opens. The actions:
   go-back   Go back to the release this computer had before.
   publish   Publish your changes as a new release ("Publish changes"; only on
             the computer that publishes releases).
+  temp NAME Try a program without installing it ("Temp app").
   flake     Add programs or settings from a link ("Add a Flake").
   drives    Open another drive at a fixed folder every time ("Drives").
   passwords Type in the passwords the configuration needs ("Passwords").
   apps      Move installed apps to another drive ("App install locations").
   cleanup   Free disk space.
+  repair    Check the drives, programs and boot files, and replace what is
+            damaged.
 EOF
 }
 
@@ -52,6 +57,8 @@ run() {
       exec "$publish"
       ;;
     cleanup) exec "$cleanup" ;;
+    repair) exec "$repair" ;;
+    temp) exec "$temp_app" start "${@:2}" ;;
     flake)
       if [ -z "$flakes_tool" ]; then
         echo 'Add a Flake is switched off (module.flakes.enable = false).' >&2
@@ -101,6 +108,6 @@ case "${1:-menu}" in
     usage
     ;;
   *)
-    run "$1"
+    run "$@"
     ;;
 esac
