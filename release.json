@@ -1,9 +1,14 @@
 {
   "about": "Release information of this Noid-OS configuration, written by Nix Actions -> Publish changes. Do not edit it by hand.",
   "channel": "github:em-host/NoidOS",
-  "release": 5,
-  "date": "2026-12-23",
+  "release": 6,
+  "date": "2026-12-24",
   "notes": [
+    {
+      "release": 6,
+      "date": "2026-12-24",
+      "note": "."
+    },
     {
       "release": 5,
       "date": "2026-12-23",
@@ -43,7 +48,7 @@
     "modules/common/app-store/appimage-open.sh": "51f47ec865bbc0db730004ff79fc82d8348eee2ac26c2f16fe0de3b6e0808fe3",
     "modules/common/app-store/install-appimage-extras.sh": "115856c91e8b65ff1d50089f3e255f8953c91a4be4ee56914c0d819d97344404",
     "modules/common/boot.nix": "d9e4062ff436e3e1da65350be7339b79010fa83c52ce3193187aed30e0ea5132",
-    "modules/common/de-switch.nix": "7e258bcb78906a5481809e34016fb0222df33e8d69c6eec48fdcb7cf4388d4ba",
+    "modules/common/de-switch.nix": "20ca2617f20157197aefdf50427d29e64fc6f3204fe527936c2d3507a2fe69cf",
     "modules/common/default-apps.nix": "bdaa97d53719384422d2cc86e039ad5d5f58adc263bc806ba7e11ba07c4d5a8a",
     "modules/common/default.nix": "8b43395773ab0ac7a870aa41cac5b299dab71370776008d840b6e4615eda248f",
     "modules/common/drives.nix": "115c9d18d973148438bfdacc424e8009ed353ff5a1fe2e3e0ce8549bf85d2d5c",

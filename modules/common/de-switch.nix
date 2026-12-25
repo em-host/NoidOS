@@ -5,6 +5,7 @@ let
   isPlasma = cfg.DE == "plasma";
   isGnome = cfg.DE == "gnome";
   isCosmic = cfg.DE == "cosmic";
+  gtkThemeHelper = "${pkgs.kdePackages.kde-gtk-config}/lib/kconf_update_bin/gtk_theme";
 in
 {
   options.module.de-switch.enable = mod.enableByDefault "the desktop environment";
@@ -43,6 +44,24 @@ in
         kcalc
         plasma-systemmonitor
       ];
+
+      # nixpkgs workaround (seen on c555305): on first login Plasma gives GTK apps the Breeze
+      # theme through this helper, but kconf_update only looks for it in kconfig's own lib
+      # folder. The theme name stays empty, and GTK apps running as root (GParted) turn light:
+      # they are told the theme's name (Breeze or Breeze-Dark), never the dark preference.
+      # The helper only fills in an empty name, so a theme picked in System Settings stays.
+      # Remove once ~/.config/kconf_updaterc lists gtk_theme as done under gtkconfig.upd.
+      systemd.user.services.plasma-gtk-theme = {
+        description = "Default GTK theme for Plasma";
+        wantedBy = [ "plasma-kded6.service" ];
+        before = [ "plasma-kded6.service" ];
+        unitConfig.ConditionPathExists = gtkThemeHelper;
+        serviceConfig.Type = "oneshot";
+        script = ''
+          export XDG_DATA_DIRS="${pkgs.glib.getSchemaDataDirPath pkgs.gsettings-desktop-schemas}:$XDG_DATA_DIRS"
+          exec ${gtkThemeHelper}
+        '';
+      };
     })
 
     (lib.mkIf isGnome {
